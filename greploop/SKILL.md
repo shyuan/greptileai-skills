@@ -1,10 +1,10 @@
 ---
 name: greploop
 description: >
-  Iteratively improves a PR (GitHub), MR (GitLab), or shelved changelist (Perforce) until Greptile
-  gives it a 5/5 confidence score with zero unresolved comments. Triggers Greptile review, fixes all
-  actionable comments, pushes/re-shelves, re-triggers review, and repeats. Use when the user wants to
-  fully optimize a PR/MR/CL against Greptile's code review standards.
+  Use when the user wants to fully optimize a PR, MR, or Perforce changelist against Greptile's
+  code review standards — achieving a 5/5 confidence score with zero unresolved comments. Supports
+  GitHub, GitLab, and Perforce. Trigger phrases: "run greploop", "fix greptile comments",
+  "pass greptile", "get to 5/5", "clean up greptile review", "make greptile happy".
 license: MIT
 compatibility: Requires git, gh (GitHub CLI) or glab (GitLab CLI) authenticated, and Greptile installed on the repo. For Perforce, requires p4 CLI authenticated.
 metadata:
@@ -98,26 +98,100 @@ Wait for checks to start after push/shelve:
 sleep 5
 ```
 
-**GitHub** — check if Greptile is already running before posting a new trigger comment:
+> **Cost guard — every `@greptile review` you post may be a billed review.**
+> Greptile bills per review: each developer seat includes 50 reviews/month, then
+> **$1 per review** over that. A naive "request a review every iteration" loop burns
+> paid reviews fast. Two things make a manual trigger wasteful:
+>
+> 1. **HEAD already reviewed** — iteration 1 on a PR Greptile already covered (no new
+>    push), or an iteration where you only resolved threads / handled informational
+>    comments without changing code (HEAD SHA unchanged). Never re-review the same SHA.
+> 2. **Auto-review-on-commit is enabled** — many repos configure Greptile to review
+>    automatically on every push. There, the `git push` above *already* spends a
+>    review; a manual `@greptile review` on top **double-bills the same commit**. The
+>    proactive-trigger behaviour below is only for repos *without* auto-review.
+>
+> You usually can't read the repo's auto-review setting via the API, so don't try to.
+> Instead **let the push settle, then only trigger if no review showed up on its own** —
+> this is correct whether or not auto-review is on, and never double-bills.
 
-```bash
-GREPTILE_STATE=$(gh pr checks <PR_NUMBER> --json name,state | jq -r '.[] | select(.name | test("greptile"; "i")) | .state')
-```
+> **Rationalization Table — reasons to skip the guard that are always wrong:**
+>
+> | "It's fine because…" | Why it's wrong |
+> |---|---|
+> | "I just pushed, Greptile definitely auto-reviewed already" | You cannot know without waiting; skipping the grace window double-bills on auto-review repos |
+> | "The grace window is too slow, I'll trigger immediately" | 90s is the minimum to detect auto-review; triggering early wastes a billable review |
+> | "This is iteration 1, no review exists yet" | Greptile may have reviewed an earlier push on the same PR; always check `covers_head` first |
+> | "The state check failed, so no review is running" | A failed state check means *unknown*, not *absent*; wait rather than triggering |
 
-If Greptile is **not** already running (`PENDING` or `IN_PROGRESS`), request a fresh review:
-
-```bash
-if [ "$GREPTILE_STATE" != "PENDING" ] && [ "$GREPTILE_STATE" != "IN_PROGRESS" ]; then
-  gh pr comment <PR_NUMBER> --body "@greptile review"
-fi
-```
-
-Then poll for the Greptile check run to complete:
+**GitHub** — gather state: current HEAD, any in-flight review, and the SHA the latest
+Greptile summary already reviewed (its footer carries `Last reviewed commit: <sha>`).
 
 ```bash
 HEAD_SHA=$(gh pr view <PR_NUMBER> --json headRefOid -q .headRefOid)
+[ -n "$HEAD_SHA" ] || { echo "Error: could not determine HEAD SHA for PR <PR_NUMBER>" >&2; exit 1; }
 
-while true; do
+# Return the state of the first Greptile check (single value, safe for string comparison).
+greptile_state() { gh pr checks <PR_NUMBER> --json name,state 2>/dev/null | jq -r '[.[] | select(.name | test("greptile";"i"))] | first // empty | .state'; }
+last_reviewed() {
+  gh api --paginate "repos/{owner}/{repo}/issues/<PR_NUMBER>/comments?per_page=100" \
+    --jq '[.[] | select(.user.login | test("greptile";"i")) | select(.body | test("Last reviewed commit";"i"))] | sort_by(.updated_at) | last // {} | .body' \
+    | grep -oiE 'Last reviewed commit[^a-f0-9]*[a-f0-9]{7,40}' | grep -oiE '[a-f0-9]{7,40}' | tail -1
+}
+# "is HEAD already covered?" — prefix match, since the footer may abbreviate the SHA.
+covers_head() { local lr; lr=$(last_reviewed); [ -n "$lr" ] && [ "${HEAD_SHA#$lr}" != "$HEAD_SHA" ]; }
+```
+
+Decide whether to trigger. Skip (and go to step B) if HEAD is already reviewed or a
+review is already running. Otherwise give an auto-review-on-push a **grace window** to
+appear by itself; only post `@greptile review` if nothing materialises.
+
+```bash
+TRIGGERED=0
+AUTO_DETECTED=0
+if covers_head; then
+  echo "Skipping trigger: HEAD ($HEAD_SHA) already reviewed — reading existing result."
+elif [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+  echo "A review is already in flight (auto-trigger or prior request) — waiting, not re-triggering."
+  AUTO_DETECTED=1
+else
+  # Grace window: wait for auto-review-on-commit to start/finish for THIS HEAD before
+  # spending a manual review. ~90s total (9 x 10s) is enough for auto-review to register.
+  for i in $(seq 1 9); do
+    if covers_head; then
+      echo "Auto-review picked up HEAD on its own — not triggering manually."
+      AUTO_DETECTED=1; break
+    fi
+    STATE=$(greptile_state)
+    if [ "$STATE" = "PENDING" ] || [ "$STATE" = "IN_PROGRESS" ]; then
+      echo "Auto-review picked up HEAD on its own — not triggering manually."
+      AUTO_DETECTED=1; break
+    fi
+    sleep 10
+  done
+  # Still nothing after the grace window → this repo isn't auto-reviewing; trigger once.
+  if [ "$AUTO_DETECTED" = 0 ] && ! covers_head; then
+    if gh pr comment <PR_NUMBER> --body "@greptile review"; then
+      TRIGGERED=1
+    else
+      echo "Warning: failed to post @greptile review comment" >&2
+    fi
+  fi
+fi
+```
+
+Then poll for the Greptile check run to complete — **but only if you actually
+triggered or a review was already in flight**. If you skipped because HEAD was
+already reviewed, do **not** poll (Greptile may surface its result only as an issue
+comment / PR review with no check-run on that commit, so the poll would hang waiting
+for a check that never appears) — go straight to step B and read the existing result.
+
+```bash
+if [ "$TRIGGERED" = 1 ] || [ "$AUTO_DETECTED" = 1 ] || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+POLL_MAX=60  # 60 × 10s = 10 min hard ceiling
+POLL_COUNT=0
+while [ $POLL_COUNT -lt $POLL_MAX ]; do
+  POLL_COUNT=$((POLL_COUNT + 1))
   GREPTILE_CHECK=$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/check-runs" \
     --jq '.check_runs[] | select(.name | test("greptile"; "i"))' 2>/dev/null)
   
@@ -142,6 +216,10 @@ while true; do
   echo "Waiting for Greptile... (status: $STATUS)"
   sleep 10
 done
+if [ $POLL_COUNT -ge $POLL_MAX ]; then
+  echo "Warning: timed out waiting for Greptile check run after $((POLL_MAX * 10))s" >&2
+fi
+fi
 ```
 
 **GitLab** — check if Greptile is already running before posting a trigger comment:
@@ -166,7 +244,10 @@ Then poll for the Greptile pipeline job to complete (see [GitLab API reference](
 ```bash
 HEAD_SHA=$(glab mr view <MR_IID> --output json | jq -r '.sha')
 
-while true; do
+POLL_MAX=60  # 60 × 10s = 10 min hard ceiling
+POLL_COUNT=0
+while [ $POLL_COUNT -lt $POLL_MAX ]; do
+  POLL_COUNT=$((POLL_COUNT + 1))
   PIPELINES=$(glab api "projects/:fullpath/merge_requests/<MR_IID>/pipelines")
   # Find the most recent pipeline for this SHA
   PIPELINE_ID=$(echo "$PIPELINES" | jq -r --arg sha "$HEAD_SHA" \
@@ -197,6 +278,9 @@ while true; do
   echo "Waiting for Greptile... (status: $JOB_STATUS)"
   sleep 10
 done
+if [ $POLL_COUNT -ge $POLL_MAX ]; then
+  echo "Warning: timed out waiting for Greptile pipeline after $((POLL_MAX * 10))s" >&2
+fi
 ```
 
 #### B. Fetch Greptile review results
@@ -393,6 +477,15 @@ After exiting the loop, summarize:
 | Remaining comments | N (if any) |
 
 If the loop exited due to max iterations, list any remaining unresolved comments and suggest next steps.
+
+## Gotchas
+
+- **GitLab job name doesn't contain "greptile"** — Some installations name the job differently (e.g., "code-review", "ai-review"). Verify the job name on first run and adjust the `test("greptile"; "i")` filter if needed.
+- **GitHub check run vs. issue comment** — When `covers_head` is true and you skip the poll, Greptile's result only exists as an edited issue comment, not a check run. Always read from the issue comment endpoint (step B), not the check-runs endpoint, in this case.
+- **Greptile edits its existing comment instead of posting a new one** — On re-reviews, Greptile updates the same comment rather than creating a new one. Always sort by `updated_at` and read the latest body, not the latest-created comment.
+- **Perforce Swarm review ID ≠ CL number** — The Swarm `<REVIEW_ID>` is a separate entity from the changelist number. Find it via `GET /api/v11/reviews?change=<CL_NUMBER>` before fetching comments.
+- **Informational comments still block 5/5** — Greptile sometimes counts its own informational notes in the unresolved comment count. Always resolve all threads in step E, including informational ones.
+- **Max 5 iterations is a hard stop** — Never extend the loop to "just one more iteration". Report remaining issues and let the user decide.
 
 ## Output format
 
