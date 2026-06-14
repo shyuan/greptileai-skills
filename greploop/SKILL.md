@@ -98,25 +98,75 @@ Wait for checks to start after push/shelve:
 sleep 5
 ```
 
-**GitHub** — check if Greptile is already running before posting a new trigger comment:
+> **Cost guard — every `@greptile review` you post may be a billed review.**
+> Greptile bills per review: each developer seat includes 50 reviews/month, then
+> **$1 per review** over that. A naive "request a review every iteration" loop burns
+> paid reviews fast. Two things make a manual trigger wasteful:
+>
+> 1. **HEAD already reviewed** — iteration 1 on a PR Greptile already covered (no new
+>    push), or an iteration where you only resolved threads / handled informational
+>    comments without changing code (HEAD SHA unchanged). Never re-review the same SHA.
+> 2. **Auto-review-on-commit is enabled** — many repos configure Greptile to review
+>    automatically on every push. There, the `git push` above *already* spends a
+>    review; a manual `@greptile review` on top **double-bills the same commit**. The
+>    proactive-trigger behaviour below is only for repos *without* auto-review.
+>
+> You usually can't read the repo's auto-review setting via the API, so don't try to.
+> Instead **let the push settle, then only trigger if no review showed up on its own** —
+> this is correct whether or not auto-review is on, and never double-bills.
 
-```bash
-GREPTILE_STATE=$(gh pr checks <PR_NUMBER> --json name,state | jq -r '.[] | select(.name | test("greptile"; "i")) | .state')
-```
-
-If Greptile is **not** already running (`PENDING` or `IN_PROGRESS`), request a fresh review:
-
-```bash
-if [ "$GREPTILE_STATE" != "PENDING" ] && [ "$GREPTILE_STATE" != "IN_PROGRESS" ]; then
-  gh pr comment <PR_NUMBER> --body "@greptile review"
-fi
-```
-
-Then poll for the Greptile check run to complete:
+**GitHub** — gather state: current HEAD, any in-flight review, and the SHA the latest
+Greptile summary already reviewed (its footer carries `Last reviewed commit: <sha>`).
 
 ```bash
 HEAD_SHA=$(gh pr view <PR_NUMBER> --json headRefOid -q .headRefOid)
 
+greptile_state() { gh pr checks <PR_NUMBER> --json name,state 2>/dev/null | jq -r '.[] | select(.name | test("greptile"; "i")) | .state'; }
+last_reviewed() {
+  gh api --paginate "repos/{owner}/{repo}/issues/<PR_NUMBER>/comments?per_page=100" \
+    --jq '[.[] | select(.user.login | test("greptile"; "i"))] | sort_by(.updated_at) | last | .body' \
+    | grep -oiE 'Last reviewed commit[^a-f0-9]*[a-f0-9]{7,40}' | grep -oiE '[a-f0-9]{7,40}' | tail -1
+}
+# "is HEAD already covered?" — prefix match, since the footer may abbreviate the SHA.
+covers_head() { local lr; lr=$(last_reviewed); [ -n "$lr" ] && [ "${HEAD_SHA#$lr}" != "$HEAD_SHA" ]; }
+```
+
+Decide whether to trigger. Skip (and go to step B) if HEAD is already reviewed or a
+review is already running. Otherwise give an auto-review-on-push a **grace window** to
+appear by itself; only post `@greptile review` if nothing materialises.
+
+```bash
+TRIGGERED=0
+if covers_head; then
+  echo "Skipping trigger: HEAD ($HEAD_SHA) already reviewed — reading existing result."
+elif [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+  echo "A review is already in flight (auto-trigger or prior request) — waiting, not re-triggering."
+else
+  # Grace window: wait for auto-review-on-commit to start/finish for THIS HEAD before
+  # spending a manual review. ~90s total (9 x 10s) is enough for auto-review to register.
+  for i in $(seq 1 9); do
+    if covers_head || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+      echo "Auto-review picked up HEAD on its own — not triggering manually."
+      break
+    fi
+    sleep 10
+  done
+  # Still nothing after the grace window → this repo isn't auto-reviewing; trigger once.
+  if ! covers_head && [ "$(greptile_state)" != "PENDING" ] && [ "$(greptile_state)" != "IN_PROGRESS" ]; then
+    gh pr comment <PR_NUMBER> --body "@greptile review"
+    TRIGGERED=1
+  fi
+fi
+```
+
+Then poll for the Greptile check run to complete — **but only if you actually
+triggered or a review was already in flight**. If you skipped because HEAD was
+already reviewed, do **not** poll (Greptile may surface its result only as an issue
+comment / PR review with no check-run on that commit, so the poll would hang waiting
+for a check that never appears) — go straight to step B and read the existing result.
+
+```bash
+if [ "$TRIGGERED" = 1 ] || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
 while true; do
   GREPTILE_CHECK=$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/check-runs" \
     --jq '.check_runs[] | select(.name | test("greptile"; "i"))' 2>/dev/null)
@@ -142,6 +192,7 @@ while true; do
   echo "Waiting for Greptile... (status: $STATUS)"
   sleep 10
 done
+fi
 ```
 
 **GitLab** — check if Greptile is already running before posting a trigger comment:
