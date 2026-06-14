@@ -120,11 +120,13 @@ Greptile summary already reviewed (its footer carries `Last reviewed commit: <sh
 
 ```bash
 HEAD_SHA=$(gh pr view <PR_NUMBER> --json headRefOid -q .headRefOid)
+[ -n "$HEAD_SHA" ] || { echo "Error: could not determine HEAD SHA for PR <PR_NUMBER>" >&2; exit 1; }
 
-greptile_state() { gh pr checks <PR_NUMBER> --json name,state 2>/dev/null | jq -r '.[] | select(.name | test("greptile"; "i")) | .state'; }
+# Return the state of the first Greptile check (single value, safe for string comparison).
+greptile_state() { gh pr checks <PR_NUMBER> --json name,state 2>/dev/null | jq -r '[.[] | select(.name | test("greptile";"i"))] | first // empty | .state'; }
 last_reviewed() {
   gh api --paginate "repos/{owner}/{repo}/issues/<PR_NUMBER>/comments?per_page=100" \
-    --jq '[.[] | select(.user.login | test("greptile"; "i"))] | sort_by(.updated_at) | last | .body' \
+    --jq '[.[] | select(.user.login | test("greptile";"i")) | select(.body | test("Last reviewed commit";"i"))] | sort_by(.updated_at) | last // {} | .body' \
     | grep -oiE 'Last reviewed commit[^a-f0-9]*[a-f0-9]{7,40}' | grep -oiE '[a-f0-9]{7,40}' | tail -1
 }
 # "is HEAD already covered?" — prefix match, since the footer may abbreviate the SHA.
@@ -137,24 +139,34 @@ appear by itself; only post `@greptile review` if nothing materialises.
 
 ```bash
 TRIGGERED=0
+AUTO_DETECTED=0
 if covers_head; then
   echo "Skipping trigger: HEAD ($HEAD_SHA) already reviewed — reading existing result."
 elif [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
   echo "A review is already in flight (auto-trigger or prior request) — waiting, not re-triggering."
+  AUTO_DETECTED=1
 else
   # Grace window: wait for auto-review-on-commit to start/finish for THIS HEAD before
   # spending a manual review. ~90s total (9 x 10s) is enough for auto-review to register.
   for i in $(seq 1 9); do
-    if covers_head || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+    if covers_head; then
       echo "Auto-review picked up HEAD on its own — not triggering manually."
-      break
+      AUTO_DETECTED=1; break
+    fi
+    STATE=$(greptile_state)
+    if [ "$STATE" = "PENDING" ] || [ "$STATE" = "IN_PROGRESS" ]; then
+      echo "Auto-review picked up HEAD on its own — not triggering manually."
+      AUTO_DETECTED=1; break
     fi
     sleep 10
   done
   # Still nothing after the grace window → this repo isn't auto-reviewing; trigger once.
-  if ! covers_head && [ "$(greptile_state)" != "PENDING" ] && [ "$(greptile_state)" != "IN_PROGRESS" ]; then
-    gh pr comment <PR_NUMBER> --body "@greptile review"
-    TRIGGERED=1
+  if [ "$AUTO_DETECTED" = 0 ] && ! covers_head; then
+    if gh pr comment <PR_NUMBER> --body "@greptile review"; then
+      TRIGGERED=1
+    else
+      echo "Warning: failed to post @greptile review comment" >&2
+    fi
   fi
 fi
 ```
@@ -166,8 +178,11 @@ comment / PR review with no check-run on that commit, so the poll would hang wai
 for a check that never appears) — go straight to step B and read the existing result.
 
 ```bash
-if [ "$TRIGGERED" = 1 ] || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
-while true; do
+if [ "$TRIGGERED" = 1 ] || [ "$AUTO_DETECTED" = 1 ] || [ "$(greptile_state)" = "PENDING" ] || [ "$(greptile_state)" = "IN_PROGRESS" ]; then
+POLL_MAX=60  # 60 × 10s = 10 min hard ceiling
+POLL_COUNT=0
+while [ $POLL_COUNT -lt $POLL_MAX ]; do
+  POLL_COUNT=$((POLL_COUNT + 1))
   GREPTILE_CHECK=$(gh api "repos/{owner}/{repo}/commits/$HEAD_SHA/check-runs" \
     --jq '.check_runs[] | select(.name | test("greptile"; "i"))' 2>/dev/null)
   
@@ -192,6 +207,9 @@ while true; do
   echo "Waiting for Greptile... (status: $STATUS)"
   sleep 10
 done
+if [ $POLL_COUNT -ge $POLL_MAX ]; then
+  echo "Warning: timed out waiting for Greptile check run after $((POLL_MAX * 10))s" >&2
+fi
 fi
 ```
 
