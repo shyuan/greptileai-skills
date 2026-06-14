@@ -1,10 +1,10 @@
 ---
 name: greploop
 description: >
-  Iteratively improves a PR (GitHub), MR (GitLab), or shelved changelist (Perforce) until Greptile
-  gives it a 5/5 confidence score with zero unresolved comments. Triggers Greptile review, fixes all
-  actionable comments, pushes/re-shelves, re-triggers review, and repeats. Use when the user wants to
-  fully optimize a PR/MR/CL against Greptile's code review standards.
+  Use when the user wants to fully optimize a PR, MR, or Perforce changelist against Greptile's
+  code review standards — achieving a 5/5 confidence score with zero unresolved comments. Supports
+  GitHub, GitLab, and Perforce. Trigger phrases: "run greploop", "fix greptile comments",
+  "pass greptile", "get to 5/5", "clean up greptile review", "make greptile happy".
 license: MIT
 compatibility: Requires git, gh (GitHub CLI) or glab (GitLab CLI) authenticated, and Greptile installed on the repo. For Perforce, requires p4 CLI authenticated.
 metadata:
@@ -114,6 +114,15 @@ sleep 5
 > You usually can't read the repo's auto-review setting via the API, so don't try to.
 > Instead **let the push settle, then only trigger if no review showed up on its own** —
 > this is correct whether or not auto-review is on, and never double-bills.
+
+> **Rationalization Table — reasons to skip the guard that are always wrong:**
+>
+> | "It's fine because…" | Why it's wrong |
+> |---|---|
+> | "I just pushed, Greptile definitely auto-reviewed already" | You cannot know without waiting; skipping the grace window double-bills on auto-review repos |
+> | "The grace window is too slow, I'll trigger immediately" | 90s is the minimum to detect auto-review; triggering early wastes a billable review |
+> | "This is iteration 1, no review exists yet" | Greptile may have reviewed an earlier push on the same PR; always check `covers_head` first |
+> | "The state check failed, so no review is running" | A failed state check means *unknown*, not *absent*; wait rather than triggering |
 
 **GitHub** — gather state: current HEAD, any in-flight review, and the SHA the latest
 Greptile summary already reviewed (its footer carries `Last reviewed commit: <sha>`).
@@ -235,7 +244,10 @@ Then poll for the Greptile pipeline job to complete (see [GitLab API reference](
 ```bash
 HEAD_SHA=$(glab mr view <MR_IID> --output json | jq -r '.sha')
 
-while true; do
+POLL_MAX=60  # 60 × 10s = 10 min hard ceiling
+POLL_COUNT=0
+while [ $POLL_COUNT -lt $POLL_MAX ]; do
+  POLL_COUNT=$((POLL_COUNT + 1))
   PIPELINES=$(glab api "projects/:fullpath/merge_requests/<MR_IID>/pipelines")
   # Find the most recent pipeline for this SHA
   PIPELINE_ID=$(echo "$PIPELINES" | jq -r --arg sha "$HEAD_SHA" \
@@ -266,6 +278,9 @@ while true; do
   echo "Waiting for Greptile... (status: $JOB_STATUS)"
   sleep 10
 done
+if [ $POLL_COUNT -ge $POLL_MAX ]; then
+  echo "Warning: timed out waiting for Greptile pipeline after $((POLL_MAX * 10))s" >&2
+fi
 ```
 
 #### B. Fetch Greptile review results
@@ -462,6 +477,15 @@ After exiting the loop, summarize:
 | Remaining comments | N (if any) |
 
 If the loop exited due to max iterations, list any remaining unresolved comments and suggest next steps.
+
+## Gotchas
+
+- **GitLab job name doesn't contain "greptile"** — Some installations name the job differently (e.g., "code-review", "ai-review"). Verify the job name on first run and adjust the `test("greptile"; "i")` filter if needed.
+- **GitHub check run vs. issue comment** — When `covers_head` is true and you skip the poll, Greptile's result only exists as an edited issue comment, not a check run. Always read from the issue comment endpoint (step B), not the check-runs endpoint, in this case.
+- **Greptile edits its existing comment instead of posting a new one** — On re-reviews, Greptile updates the same comment rather than creating a new one. Always sort by `updated_at` and read the latest body, not the latest-created comment.
+- **Perforce Swarm review ID ≠ CL number** — The Swarm `<REVIEW_ID>` is a separate entity from the changelist number. Find it via `GET /api/v11/reviews?change=<CL_NUMBER>` before fetching comments.
+- **Informational comments still block 5/5** — Greptile sometimes counts its own informational notes in the unresolved comment count. Always resolve all threads in step E, including informational ones.
+- **Max 5 iterations is a hard stop** — Never extend the loop to "just one more iteration". Report remaining issues and let the user decide.
 
 ## Output format
 
